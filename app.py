@@ -7,11 +7,94 @@ from flask_cors import CORS
 import os
 from io import BytesIO
 import json
+import re
+import socket
+import ipaddress
+from urllib.parse import urlparse
+import requests
 from env_loader import get_client_id
 
 app = Flask(__name__)
 CORS(app)
 chatbot = get_chat_model()
+
+# --- the user's own AI: requests carrying X-AI-* headers go to their OpenAI-compatible endpoint ---
+
+class AIError(Exception):
+    def __init__(self, message, status=502):
+        super().__init__(message)
+        self.status = status
+
+@app.errorhandler(AIError)
+def ai_error(error):
+    return jsonify({"error": str(error)}), error.status
+
+def private_endpoints_allowed():
+    return os.environ.get("ALLOW_PRIVATE_AI_ENDPOINTS") == "true"
+
+# whether this server may call localhost, so the settings panel only offers Ollama and vLLM where they can work
+@app.route("/ai-local")
+def ai_local():
+    return jsonify({"allowed": private_endpoints_allowed()})
+
+def check_endpoint(url):
+    host = urlparse(url).hostname
+    if urlparse(url).scheme not in ("http", "https") or not host:
+        raise AIError("The endpoint must be an http:// or https:// URL.", 400)
+    if private_endpoints_allowed():
+        return
+    # users pick the address, so without this anyone could make the server call its own private network
+    # shortcut: resolved once, so DNS rebinding can slip past; pin the IP if this ever faces abuse
+    try:
+        addresses = {info[4][0].split("%")[0] for info in socket.getaddrinfo(host, None)}
+    except socket.gaierror:
+        raise AIError(f"Couldn't find the host {host}.", 400)
+    if not all(ipaddress.ip_address(a).is_global for a in addresses):
+        raise AIError("This RaDAR server can't reach private addresses like localhost. Run RaDAR's server on "
+                      "your own machine with ALLOW_PRIVATE_AI_ENDPOINTS=true in its .env, or give your model a public URL.", 400)
+
+def call_ai(method, path, timeout=15, **kwargs):
+    endpoint = request.headers["X-AI-Endpoint"].rstrip("/")
+    check_endpoint(endpoint)
+    key = request.headers.get("X-AI-Key", "")
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    if urlparse(endpoint).hostname.endswith("anthropic.com"):
+        # Anthropic's own routes (like /models) take the key in x-api-key
+        headers |= {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    try:
+        # no redirects: one could lead past check_endpoint
+        response = requests.request(method, endpoint + path, headers=headers, timeout=timeout, allow_redirects=False, **kwargs)
+    except requests.RequestException:
+        raise AIError(f"Couldn't reach {endpoint}. Is it running, and can RaDAR's server reach it?")
+    if response.status_code in (401, 403):
+        raise AIError("Your AI provider rejected the API key.")
+    if not response.ok:
+        raise AIError(f"Your AI provider answered {response.status_code}: {response.text[:300]}")
+    try:
+        return response.json()
+    except ValueError:
+        raise AIError("That endpoint didn't answer like an OpenAI-compatible API.")
+
+def ask(prompt):
+    if "X-AI-Endpoint" not in request.headers:
+        return chatbot.generate_content(contents=prompt).text
+    body = {"model": request.headers.get("X-AI-Model", ""), "messages": [{"role": "user", "content": prompt}]}
+    if urlparse(request.headers["X-AI-Endpoint"]).hostname.endswith("anthropic.com"):
+        body["max_tokens"] = 8192  # Claude needs a cap; OpenAI's newer models reject this field
+    try:
+        text = call_ai("POST", "/chat/completions", timeout=300, json=body)["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError):
+        raise AIError("Your AI's reply had no message in it.")
+    # reasoning models (deepseek-r1, qwen3) put their thinking before the answer
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+
+@app.route("/ai-models")
+def ai_models():
+    if "X-AI-Endpoint" not in request.headers:
+        return jsonify({"error": "No endpoint given"}), 400
+    data = call_ai("GET", "/models")
+    # Gemini prefixes its ids with "models/"
+    return jsonify({"models": sorted(m["id"].removeprefix("models/") for m in data.get("data", []) if "id" in m)})
 
 def parse_json(text):
     # model replies come fenced (```json ... ```) or bare, sometimes with prose around them
@@ -49,13 +132,13 @@ def process_job_description():
     
     prompt = JOB_TITLE_EXTRACTION_TEMPLATE.format(job_description=job_description_text)
     # the model sometimes still decorates its answer; the title is used as a label everywhere
-    job_title = chatbot.generate_content(contents=prompt).text.strip().splitlines()[0].strip(" *\"'.")
+    job_title = ask(prompt).strip().splitlines()[0].strip(" *\"'.")
     prompt = COMPANY_NAME_EXTRACTION_TEMPLATE.format(job_description=job_description_text)
-    company_name = chatbot.generate_content(contents=prompt).text.strip()
+    company_name = ask(prompt).strip()
     prompt = KEYWORD_EXTRACTION_TEMPLATE.format(position=job_title, company=company_name, job_description=job_description_text)
-    keywords = chatbot.generate_content(contents=prompt).text
+    keywords = ask(prompt)
     prompt = TO_BE_NOTED_EXTRACTION_TEMPLATE.format(position=job_title, company=company_name, job_description=job_description_text)
-    notes = chatbot.generate_content(contents=prompt).text
+    notes = ask(prompt)
     
     try:
         keywords = parse_json(keywords)
@@ -110,7 +193,7 @@ def get_resume_alignment_score():
     position = request.form.get("position")
     company = request.form.get("company")
     prompt = ALIGNMENT_SCORE_TEMPLATE.format(position=position, company=company, job_description=jd, resume=resume_text)
-    alignment_score = chatbot.generate_content(contents=prompt).text.strip()
+    alignment_score = ask(prompt).strip()
     # print(alignment_score)
     return jsonify({"alignment_score": alignment_score})
 
@@ -121,8 +204,10 @@ def get_company_domain():
         if "company" not in data:
             return jsonify({"error": "Company not provided"}), 400
         prompt = COMPANY_DOMAIN_EXTRACTION_TEMPLATE.format(company=data["company"])
-        domain = chatbot.generate_content(contents=prompt).text.strip()
+        domain = ask(prompt).strip()
         return jsonify({"domain": domain})
+    except AIError:
+        raise
     except Exception as error:
         print(f"Company domain extraction error: {error}")
         return error, 500
@@ -141,7 +226,7 @@ def get_company_values():
     position = data["job_title"].strip()
 
     prompt = COMPANY_VALUES_GENERATION_TEMPLATE.format(company=company, position=position)
-    values_data = chatbot.generate_content(contents=prompt).text
+    values_data = ask(prompt)
     values_data = parse_json(values_data)
 
     return jsonify(values_data)
@@ -152,7 +237,7 @@ def summarize_resume():
     # print("Recieved resume for summarisation")
     resume_text = request.form.get("resume")
     prompt = SUMMARISE_RESUME_TEMPLATE.format(resume=resume_text)
-    summary = chatbot.generate_content(contents=prompt).text
+    summary = ask(prompt)
     summary = parse_json(summary)
     # print(summary.text)
     return jsonify({"summary": summary})
@@ -163,7 +248,7 @@ def improve_resume():
     resume_text = request.form.get("resume")
     # print("Recieved resume for improvement analysis")
     prompt = GENERAL_RESUME_IMPROVEMENT_TEMPLATE.format(resume=resume_text)
-    improvements = chatbot.generate_content(contents=prompt).text
+    improvements = ask(prompt)
     # improvements = improvements.replace("```", "")
     # improvements = improvements.replace("]", "")
     improvements = parse_json(improvements)
@@ -196,12 +281,12 @@ def generate_cover_letter():
 
     prompt = COVER_LETTER_GENERATION_TEMPLATE.format(position=position, company=company, job_description=jd, resume=resume_text, context=context)
     # print(prompt)
-    cover_letter_json = chatbot.generate_content(contents=prompt).text
+    cover_letter_json = ask(prompt)
     cover_letter = parse_json(cover_letter_json)
     # print(cover_letter)
 
     prompt = COVER_LETTER_IMPROVEMENT_TEMPLATE.format(position=position, company=company, job_description=jd, resume=resume_text, cover_letter=cover_letter)
-    improvements = chatbot.generate_content(contents=prompt).text
+    improvements = ask(prompt)
     improvements = improvements.split(";")
     return jsonify({"cover_letter": cover_letter, "improvements": improvements})
 
@@ -234,10 +319,10 @@ def generate_additional_msg():
 
     prompt = ADDITIONAL_MSG_GENERATION_TEMPLATE.format(position=position, company=company, job_description=jd, resume=resume_text, context=context)
     # print(prompt)
-    additional_msg = chatbot.generate_content(contents=prompt).text
+    additional_msg = ask(prompt)
 
     prompt = ADDITIONAL_MSG_IMPROVEMENT_TEMPLATE.format(position=position, company=company, job_description=jd, resume=resume_text, additional_msg=additional_msg)
-    improvements = chatbot.generate_content(contents=prompt).text
+    improvements = ask(prompt)
     improvements = improvements.split(",")
     return jsonify({"additional_msg": additional_msg, "improvements": improvements})
 
