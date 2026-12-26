@@ -66,8 +66,12 @@ RESUME_IMPROVEMENT_ACC_TO_JD_PROMPT = """
 RESUME_IMPROVEMENT_ACC_TO_JD_TEMPLATE = ChatPromptTemplate.from_template(RESUME_IMPROVEMENT_ACC_TO_JD_PROMPT)
 
 JOB_TITLE_EXTRACTION_PROMPT = """
-    The job description the candidate is applying for is the following. Extract the job title from the job description and return it in one line string:
+    The job description the candidate is applying for is the following. Extract the job title from the job description:
     {job_description}
+
+    Reply with the job title only, at most 8 words, for example: Senior Software Engineer, Payments.
+    If no title is stated explicitly, reply with the most fitting standard job title.
+    No explanation, no quotes, no markdown, no full stop.
     """
 
 JOB_TITLE_EXTRACTION_TEMPLATE = ChatPromptTemplate.from_template(JOB_TITLE_EXTRACTION_PROMPT)
@@ -166,7 +170,7 @@ TO_BE_NOTED_EXTRACTION_PROMPT = """
         - degree requirements
         - travel requirements
         - required work mode: hybrid, onsite or remote
-    - "other_noteworthy_details": <string of ; separated other noteworthy details apart from the keys mentioned which can include: 
+    - "other_noteworthy_details": <string of ; separated other noteworthy details apart from the keys mentioned (never repeat anything already given in another key) which can include:
         - if there will be any relocation assistance
         - if there are any growth opportunities
         - any benefits and perks provided with the role

@@ -13,6 +13,17 @@ app = Flask(__name__)
 CORS(app)
 chatbot = get_chat_model()
 
+def parse_json(text):
+    # model replies come fenced (```json ... ```) or bare, sometimes with prose around them
+    text = text.strip().strip("`").removeprefix("json").strip()
+    # strict=False: the model sometimes puts raw newlines inside string values
+    try:
+        data = json.loads(text, strict=False)
+    except json.JSONDecodeError:
+        data = json.loads(text[text.find("{"):text.rfind("}") + 1], strict=False)
+    # prompts ask for "stringified json", which sometimes arrives encoded twice
+    return json.loads(data, strict=False) if isinstance(data, str) else data
+
 @app.route("/generate-embeddings", methods=["POST"])
 def generate_embeddings():
     # if "resume" not in request.files:
@@ -37,7 +48,8 @@ def process_job_description():
     job_description_text = data["jd"]
     
     prompt = JOB_TITLE_EXTRACTION_TEMPLATE.format(job_description=job_description_text)
-    job_title = chatbot.generate_content(contents=prompt).text.strip()
+    # the model sometimes still decorates its answer; the title is used as a label everywhere
+    job_title = chatbot.generate_content(contents=prompt).text.strip().splitlines()[0].strip(" *\"'.")
     prompt = COMPANY_NAME_EXTRACTION_TEMPLATE.format(job_description=job_description_text)
     company_name = chatbot.generate_content(contents=prompt).text.strip()
     prompt = KEYWORD_EXTRACTION_TEMPLATE.format(position=job_title, company=company_name, job_description=job_description_text)
@@ -46,10 +58,8 @@ def process_job_description():
     notes = chatbot.generate_content(contents=prompt).text
     
     try:
-        keywords = keywords.replace("```", "")[4:]
-        keywords = json.loads(keywords)
-        notes = notes.replace("```", "")[4:]
-        notes = json.loads(notes)
+        keywords = parse_json(keywords)
+        notes = parse_json(notes)
         special_requirements = notes["special_requirements"] if "special_requirements" in notes else None
         salary_bracket = notes["salary_bracket"] if "salary_bracket" in notes else None
         experience_level = notes["experience_level"] if "experience_level" in notes else None
@@ -132,8 +142,7 @@ def get_company_values():
 
     prompt = COMPANY_VALUES_GENERATION_TEMPLATE.format(company=company, position=position)
     values_data = chatbot.generate_content(contents=prompt).text
-    values_data = values_data.replace("```", "")[4:]
-    values_data = json.loads(values_data)
+    values_data = parse_json(values_data)
 
     return jsonify(values_data)
 
@@ -144,8 +153,7 @@ def summarize_resume():
     resume_text = request.form.get("resume")
     prompt = SUMMARISE_RESUME_TEMPLATE.format(resume=resume_text)
     summary = chatbot.generate_content(contents=prompt).text
-    summary_json = summary.replace("```", "")[4:]
-    summary = json.loads(summary_json)
+    summary = parse_json(summary)
     # print(summary.text)
     return jsonify({"summary": summary})
 
@@ -158,8 +166,7 @@ def improve_resume():
     improvements = chatbot.generate_content(contents=prompt).text
     # improvements = improvements.replace("```", "")
     # improvements = improvements.replace("]", "")
-    improvements_json = improvements.replace("```", "")[4:]
-    improvements = json.loads(improvements_json)
+    improvements = parse_json(improvements)
     # improvements = [i.replace("\"", "") for i in improvements]
     return jsonify({"improvements": improvements})
 
@@ -190,10 +197,7 @@ def generate_cover_letter():
     prompt = COVER_LETTER_GENERATION_TEMPLATE.format(position=position, company=company, job_description=jd, resume=resume_text, context=context)
     # print(prompt)
     cover_letter_json = chatbot.generate_content(contents=prompt).text
-    cover_letter_json = cover_letter_json.replace("```", "")
-    cover_letter_json = cover_letter_json[4:]
-    # print(cover_letter_json)
-    cover_letter = json.loads(cover_letter_json)
+    cover_letter = parse_json(cover_letter_json)
     # print(cover_letter)
 
     prompt = COVER_LETTER_IMPROVEMENT_TEMPLATE.format(position=position, company=company, job_description=jd, resume=resume_text, cover_letter=cover_letter)
